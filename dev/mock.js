@@ -1,0 +1,58 @@
+// Dev-only: stubs chrome.* and the Gemini API so the side panel can be previewed in a normal tab.
+(() => {
+  const captured = {
+    tabId: 1,
+    capturedAt: Date.now(),
+    info: {
+      url: "https://www.amazon.com/dp/B0EXAMPLE",
+      hostname: "www.amazon.com",
+      siteName: "Amazon.com",
+      title: "Soundcore Wireless Earbuds, Bluetooth 5.3, 40H Playtime",
+      priceText: "$49.99",
+      currency: "",
+      seller: "AnkerDirect",
+      shipsFrom: "Amazon",
+      brand: "Soundcore",
+    },
+  };
+  window.chrome = {
+    storage: { session: { get: async () => ({ capturedPage: captured }), onChanged: { addListener() {} } } },
+    tabs: { query: async () => [{ id: 1 }] },
+    scripting: { executeScript: async () => [{ result: captured.info }] },
+  };
+  const responses = {
+    root: {
+      summary: "AnkerDirect is a third-party seller using Fulfillment by Amazon, so Amazon keeps referral, fulfillment and ad fees.",
+      items: [
+        { name: "AnkerDirect (Anker Innovations)", share: 52, explanation: "Seller revenue after Amazon fees, covering manufacturing, R&D and profit.", confidence: "medium" },
+        { name: "Amazon", share: 34, explanation: "15% referral fee, ~$5 FBA fulfillment fee and typical sponsored-ad spend.", confidence: "medium" },
+        { name: "Payment processors & card networks", share: 2.5, explanation: "Interchange paid by Amazon, passed through in fees.", confidence: "low" },
+        { name: "Shipping carriers (UPS, USPS)", share: 4, explanation: "Inbound freight to Amazon warehouses paid by the seller.", confidence: "low" },
+        { name: "Contract manufacturers (China)", share: 6, explanation: "Portion of cost of goods paid directly by the seller per unit.", confidence: "low" },
+      ],
+      caveat: "Advertising spend varies widely by product.",
+    },
+    amazon: {
+      summary: "Based on Amazon's FY2024 10-K: most revenue funds fulfillment, technology & infrastructure, and staff.",
+      items: [
+        { name: "Amazon employees (wages & benefits)", share: 24, explanation: "~1.5M employees; compensation spread across fulfillment and tech.", confidence: "medium" },
+        { name: "Data-center suppliers (power, servers, chips)", share: 18, explanation: "Technology & infrastructure spend, much of it AWS capex.", confidence: "medium" },
+        { name: "Delivery contractors & carriers", share: 17, explanation: "Shipping costs incl. Delivery Service Partners.", confidence: "medium" },
+        { name: "Advertising & marketing vendors", share: 7, explanation: "Marketing expense per 10-K.", confidence: "high" },
+        { name: "Governments (taxes)", share: 3, explanation: "Income and other taxes.", confidence: "medium" },
+        { name: "Shareholders (retained profit)", share: 9, explanation: "Net income, retained; no dividend.", confidence: "high" },
+        { name: "Jeff Bezos", share: 0.8, explanation: "~9% stake in the ~9% net margin; accrues as share value.", confidence: "medium" },
+      ],
+    },
+  };
+  window.fetch = async (url, init) => {
+    await new Promise((r) => setTimeout(r, 400));
+    const ok = (body) => ({ ok: true, status: 200, json: async () => body });
+    if (String(url).includes("/models?")) {
+      return ok({ models: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"].map((n) => ({ name: `models/${n}`, supportedGenerationMethods: ["generateContent"] })) });
+    }
+    const prompt = JSON.parse(init.body).contents[0].parts[0].text;
+    const body = prompt.includes("FIRST-LEVEL") ? responses.root : responses.amazon;
+    return ok({ candidates: [{ content: { parts: [{ text: JSON.stringify(body) }] } }] });
+  };
+})();

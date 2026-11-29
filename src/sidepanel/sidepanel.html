@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Dollar Trace</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <main class="viz-root">
+      <header class="app-header">
+        <h1>Dollar Trace</h1>
+        <p class="muted">Where does your money go?</p>
+      </header>
+
+      <!-- API key: held only in a JS variable in this panel. Never written to storage. -->
+      <section class="card" id="key-section" aria-labelledby="key-heading">
+        <h2 id="key-heading">Gemini API key</h2>
+        <form id="key-form" autocomplete="off">
+          <div class="row">
+            <input
+              id="key-input"
+              type="password"
+              placeholder="Paste your key"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Gemini API key"
+              required
+            />
+            <button type="submit" class="primary">Use key</button>
+          </div>
+          <p class="hint">
+            Held in this panel's memory only, never saved to disk. It's cleared when you close the panel.
+            Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a>.
+          </p>
+        </form>
+        <div id="key-active" hidden>
+          <div class="row between">
+            <span><span class="dot ok" aria-hidden="true"></span> Key is in memory</span>
+            <button type="button" id="key-forget" class="link">Forget key</button>
+          </div>
+          <label class="field">
+            <span>Model</span>
+            <select id="model-select"></select>
+          </label>
+        </div>
+        <p id="key-error" class="error" role="alert" hidden></p>
+      </section>
+
+      <section class="card" id="purchase-section" aria-labelledby="purchase-heading">
+        <div class="row between">
+          <h2 id="purchase-heading">Purchase</h2>
+          <button type="button" id="rescan" class="link" title="Read the product from the current tab again">Re-scan page</button>
+        </div>
+        <p id="scan-status" class="hint" role="status"></p>
+        <form id="purchase-form">
+          <label class="field">
+            <span>Product</span>
+            <input id="f-title" type="text" placeholder="e.g. Wireless earbuds" />
+          </label>
+          <div class="grid2">
+            <label class="field">
+              <span>Website</span>
+              <input id="f-site" type="text" placeholder="amazon.com" />
+            </label>
+            <label class="field">
+              <span>Sold by</span>
+              <input id="f-seller" type="text" placeholder="Seller (if known)" />
+            </label>
+          </div>
+          <div class="grid2">
+            <label class="field">
+              <span>Price</span>
+              <input id="f-amount" type="number" min="0.01" step="0.01" inputmode="decimal" required />
+            </label>
+            <label class="field">
+              <span>Currency</span>
+              <input id="f-currency" type="text" maxlength="3" value="USD" pattern="[A-Za-z]{3}" required />
+            </label>
+          </div>
+          <button type="submit" class="primary wide" id="trace-btn">Trace my money</button>
+        </form>
+      </section>
+
+      <section id="results" aria-live="polite" hidden>
+        <nav aria-label="Drill-down path">
+          <ol id="breadcrumb" class="breadcrumb"></ol>
+        </nav>
+        <h2 id="node-title" class="node-title"></h2>
+        <p id="node-summary" class="summary"></p>
+
+        <div id="loading" class="loading" hidden>
+          <div class="spinner" aria-hidden="true"></div>
+          <span>Asking Gemini where this money goes…</span>
+        </div>
+        <p id="node-error" class="error" role="alert" hidden></p>
+
+        <div id="chart" class="chart" role="list"></div>
+        <p id="chart-hint" class="hint" hidden>Click a bar to see where that money goes next.</p>
+        <p id="node-caveat" class="caveat" hidden></p>
+
+        <details id="table-view" class="table-view" hidden>
+          <summary>Table view & sources</summary>
+          <table>
+            <thead>
+              <tr><th scope="col">Destination</th><th scope="col" class="num">Share</th><th scope="col" class="num">Amount</th><th scope="col">Confidence</th></tr>
+            </thead>
+            <tbody id="table-body"></tbody>
+          </table>
+        </details>
+      </section>
+
+      <footer class="disclaimer">
+        AI-generated estimates based on public information and inference. They can be wrong, especially for
+        individuals' spending. Treat them as rough illustrations, not facts.
+      </footer>
+    </main>
+    <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

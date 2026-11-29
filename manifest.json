@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Dollar Trace",
+  "version": "0.1.0",
+  "description": "See where the money from a purchase goes, and drill down recursively. Estimates powered by Gemini.",
+  "minimum_chrome_version": "116",
+  "action": {
+    "default_title": "Dollar Trace: trace this purchase"
+  },
+  "side_panel": {
+    "default_path": "src/sidepanel/sidepanel.html"
+  },
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": { "default": "Alt+Shift+D" },
+      "description": "Trace the purchase on this page"
+    }
+  },
+  "permissions": ["sidePanel", "activeTab", "scripting", "storage"],
+  "host_permissions": ["https://generativelanguage.googleapis.com/*"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src https://generativelanguage.googleapis.com"
+  }
+}

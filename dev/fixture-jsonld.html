@@ -1,0 +1,5 @@
+<!doctype html><html><head><title>Cool Mug | Shop</title>
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"Shop"},{"@type":"Product","name":"Cool Mug","brand":{"@type":"Brand","name":"MugCo"},"offers":{"@type":"Offer","price":"14.50","priceCurrency":"EUR","seller":{"@type":"Organization","name":"MugCo GmbH"}}}]}</script>
+</head><body><pre id="out"></pre>
+<script type="module">import { extractProductInfo } from "/src/extract.js"; document.getElementById("out").textContent = JSON.stringify(extractProductInfo());</script>
+</body></html>

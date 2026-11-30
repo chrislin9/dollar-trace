@@ -88,6 +88,7 @@
         </nav>
         <h2 id="node-title" class="node-title"></h2>
         <p id="node-summary" class="summary"></p>
+        <p id="node-revision" class="revision-note" hidden></p>
 
         <div id="loading" class="loading" hidden>
           <div class="spinner" aria-hidden="true"></div>
@@ -108,6 +109,34 @@
             <tbody id="table-body"></tbody>
           </table>
         </details>
+      </section>
+
+      <!-- Follow-up questions about the current trace. One conversation per trace. -->
+      <section class="card" id="chat-section" aria-labelledby="chat-heading" hidden>
+        <div class="row between">
+          <h2 id="chat-heading">Ask about this breakdown</h2>
+          <button type="button" id="chat-new" class="link" hidden>New conversation</button>
+        </div>
+        <p class="hint">
+          Ask how a number was estimated, or share what you know. If the answer shows a number is off, Gemini
+          updates the affected levels (you can undo).
+        </p>
+        <ol id="chat-log" class="chat-log" aria-live="polite"></ol>
+        <div id="chat-loading" class="loading" hidden>
+          <div class="spinner" aria-hidden="true"></div>
+          <span>Gemini is thinking…</span>
+        </div>
+        <p id="chat-error" class="error" role="alert" hidden></p>
+        <form id="chat-form" class="chat-form">
+          <textarea
+            id="chat-input"
+            rows="2"
+            maxlength="2000"
+            aria-label="Question about this breakdown"
+            placeholder="e.g. How do we know the operating-cost share is typical?"
+          ></textarea>
+          <button type="submit" id="chat-send" class="primary">Ask</button>
+        </form>
       </section>
 
       <footer class="disclaimer">

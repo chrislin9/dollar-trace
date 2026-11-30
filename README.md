@@ -23,6 +23,12 @@ based on public information.
 4. Check or edit the detected details, then click **Trace my money**.
 5. Click bars to drill down; use the breadcrumb to go back. Results you've already seen are
    cached in memory, so going back doesn't make another API call.
+6. Ask follow-up questions under **Ask about this breakdown**, e.g. "How do we know this company's
+   operating costs are typical for its industry?". Gemini says whether a figure comes from the company's
+   own filings, from averages of comparable companies, or from inference. If the answer shows a number is
+   off, it updates the affected levels (top level and drilled-down levels alike). Amounts below a changed
+   bar are recalculated, changed bars show "was X%", and **Undo these updates** reverts the latest update.
+   **New conversation** clears the chat but keeps the tree as it is.
 
 If a page can't be read (browser pages, the Web Store, PDFs), type the details in yourself.
 
@@ -36,8 +42,15 @@ If a page can't be read (browser pages, the Web Store, PDFs), type the details i
 | `src/lib/breakdown.js` | Prompts, Gemini JSON response schema, and response normalization |
 | `src/lib/gemini.js` | Minimal Gemini REST client (`models.list`, `generateContent` with `responseSchema`) |
 | `src/lib/money.js` | Price parsing and currency formatting |
-| `src/sidepanel/*` | UI: key entry, purchase form, breadcrumb, bar chart, table view |
+| `src/lib/tree.js` | The money tree for one trace: stores each level's answer, derives amounts top-down, applies revisions |
+| `src/lib/chat.js` | Follow-up questions: tree snapshot with level IDs, chat schema (answer + revisions), history |
+| `src/sidepanel/*` | UI: key entry, purchase form, breadcrumb, bar chart, table view, follow-up chat |
 | `dev/` | Preview harness with stubbed `chrome.*`/Gemini (`node dev/serve.js` → `localhost:8787/preview`) |
+
+The Gemini REST API keeps no server-side session, so a conversation is continued by resending the last
+few questions and answers with each new question, along with a fresh snapshot of every level analyzed so
+far. The tree belongs to the trace: switching models affects later requests, while levels you've already
+seen stay as they are. Click **Trace my money** again to start over with the new model.
 
 Run the unit tests with `npm test` (Node 20+, no dependencies).
 
@@ -68,7 +81,8 @@ design, and it's safer than the common alternatives.** Here are the details and 
 3. **Crash dumps / memory swap.** A key held in memory can land in a crash report or swap file. Low risk.
 4. **Free-tier data use.** On Gemini's free tier, Google may use your prompts to improve its products.
    The extension sends only the product title, site, seller, brand, price, and URL path (query strings
-   removed). It never sends page text, your name, or your address, but it does reveal what you're shopping for.
+   removed), plus any follow-up questions you type. It never sends page text, your name, or your address, but it
+   does reveal what you're shopping for. Don't type anything into the follow-up box you wouldn't want Google to see.
 5. **Prompt injection from the shopping page.** A malicious listing could put text in its title that
    tries to steer the model. The page data is fenced and marked as untrusted in the prompt, and all
    model output is rendered with `textContent` (never `innerHTML`), so the worst case is a misleading
@@ -103,3 +117,8 @@ These are illustrative estimates, not accounting. Company-level splits rest on p
 roughly right. Splits for individuals ("where Jeff Bezos's money goes") come from public reporting and
 inference, and the model is told to mark them as low confidence. Each bar shows a confidence label, and the
 table view includes the model's reasoning for every item.
+
+To keep levels consistent, each recipient is counted only once along the path you've drilled into. When you drill
+into a bar, the other bars next to it are sent to the model as "already accounted for". If the model still lists one
+of them again (for example, a founder showing up both beside "operating costs" and inside it), that amount is moved
+into "Other / unattributed" with a note, so it isn't counted twice.

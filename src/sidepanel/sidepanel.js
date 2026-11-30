@@ -1,7 +1,9 @@
 import { extractProductInfo } from "../extract.js";
-import { BREAKDOWN_SCHEMA, SYSTEM_INSTRUCTION, buildPrompt, normalizeBreakdown } from "../lib/breakdown.js";
+import { BREAKDOWN_SCHEMA, SYSTEM_INSTRUCTION, buildPrompt } from "../lib/breakdown.js";
+import { buildChatRequest, historyTextForReply, normalizeChatResponse } from "../lib/chat.js";
 import { generateJson, listModels, pickDefaultModel } from "../lib/gemini.js";
-import { formatMoney, guessCurrency, parsePrice } from "../lib/money.js";
+import { formatMoney, formatPercent, guessCurrency, parsePrice } from "../lib/money.js";
+import { applyRevisions, buildPath, createTrace, levelTitle, pathKey, setLevel, snapshotLevels, validPrefix } from "../lib/tree.js";
 import { renderChart, renderTable } from "./chart.js";
 
 // ---------------------------------------------------------------------------
@@ -14,10 +16,21 @@ let apiKey = null;
 const state = {
   model: null,
   purchase: null, // scraped/edited product info
-  path: [], // [rootNode, ...drilledItems]
-  cache: new Map(), // in-memory only; cleared on each new trace
-  inflight: null, // AbortController for the current Gemini request
+  trace: null, // money tree for the current trace (in memory only; replaced on each new trace)
+  names: [], // drilled path being viewed: [] = top level, ["Amazon"] = below the Amazon bar, ...
+  inflight: null, // AbortController for the current level request
+  chat: newChat(),
 };
+
+// One conversation per trace. The Gemini REST API keeps no session, so earlier turns are
+// resent with each question (see lib/chat.js).
+function newChat() {
+  return {
+    history: [], // [{ role: "user" | "model", text }]
+    inflight: null, // AbortController for the pending question
+    undo: null, // { levels, names, historyIndex, button } for the latest applied update
+  };
+}
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -48,6 +61,15 @@ const ui = {
   tableView: $("table-view"),
   tableBody: $("table-body"),
   tooltip: $("tooltip"),
+  nodeRevision: $("node-revision"),
+  chatSection: $("chat-section"),
+  chatLog: $("chat-log"),
+  chatForm: $("chat-form"),
+  chatInput: $("chat-input"),
+  chatSend: $("chat-send"),
+  chatNew: $("chat-new"),
+  chatLoading: $("chat-loading"),
+  chatError: $("chat-error"),
 };
 
 const setText = (node, text) => {
@@ -81,6 +103,7 @@ ui.keyForm.addEventListener("submit", async (e) => {
 ui.keyForget.addEventListener("click", () => {
   apiKey = null;
   state.inflight?.abort();
+  state.chat.inflight?.abort();
   ui.modelSelect.replaceChildren();
   ui.keyActive.hidden = true;
   ui.keyForm.hidden = false;
@@ -167,98 +190,104 @@ ui.purchaseForm.addEventListener("submit", (e) => {
     siteName: ui.fSite.value.trim(),
     seller: ui.fSeller.value.trim(),
   };
-  state.cache.clear();
-  state.path = [{ name: "Your purchase", amount, currency, purchase }];
+  state.trace = createTrace({ amount, currency, purchase });
+  state.names = [];
+  resetChat();
   ui.results.hidden = false;
+  ui.chatSection.hidden = false;
   loadCurrentNode();
 });
 
 function drillInto(item) {
-  state.path.push({ name: item.name, amount: item.amount, share: item.share, explanation: item.explanation });
+  state.names = [...state.names, item.name];
   loadCurrentNode();
   ui.results.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-function jumpTo(index) {
-  state.path = state.path.slice(0, index + 1);
+function jumpTo(names) {
+  state.names = names;
   loadCurrentNode();
 }
 
-function cacheKey() {
-  return JSON.stringify([state.model, state.path.map((n) => n.name)]);
-}
-
+/** Show the viewed level from the tree, fetching it first if it hasn't been analyzed yet. */
 async function loadCurrentNode() {
-  const root = state.path[0];
-  const node = state.path[state.path.length - 1];
-  const currency = root.currency;
-
-  renderBreadcrumb();
-  ui.nodeTitle.textContent =
-    state.path.length === 1
-      ? `Where your ${formatMoney(root.amount, currency)} goes`
-      : `Where the ${formatMoney(node.amount, currency)} to ${node.name} goes`;
-  setText(ui.nodeSummary, "");
-  setText(ui.nodeError, "");
-  setText(ui.caveat, "");
-  ui.chart.replaceChildren();
-  ui.chartHint.hidden = true;
-  ui.tableView.hidden = true;
-  ui.tooltip.hidden = true;
-
   state.inflight?.abort();
   state.inflight = null;
   ui.loading.hidden = true;
   ui.traceBtn.disabled = false;
-  const key = cacheKey();
-  let data = state.cache.get(key);
 
-  if (!data) {
-    if (!apiKey) {
-      setText(ui.nodeError, "Your API key was cleared. Enter it again to continue.");
-      return;
-    }
-    const ctrl = new AbortController();
-    state.inflight = ctrl;
-    ui.loading.hidden = false;
-    ui.traceBtn.disabled = true;
-    try {
-      const raw = await generateJson(
-        apiKey,
-        { model: state.model, system: SYSTEM_INSTRUCTION, prompt: buildPrompt(state.path), schema: BREAKDOWN_SCHEMA },
-        { signal: ctrl.signal }
-      );
-      data = normalizeBreakdown(raw, node.amount);
-      state.cache.set(key, data);
-    } catch (err) {
-      if (err.name === "AbortError") return;
-      setText(ui.nodeError, err.message || String(err));
-      return;
-    } finally {
-      if (state.inflight === ctrl) {
-        state.inflight = null;
-        ui.loading.hidden = true;
-        ui.traceBtn.disabled = false;
-      }
-    }
-    if (key !== cacheKey()) return; // user navigated elsewhere meanwhile
+  const trace = state.trace;
+  state.names = validPrefix(trace, state.names);
+  const names = state.names;
+  const key = pathKey(names);
+  renderCurrent();
+  if (trace.levels.get(key)?.data) return;
+
+  if (!apiKey) {
+    setText(ui.nodeError, "Your API key was cleared. Enter it again to continue.");
+    return;
   }
+  const ctrl = new AbortController();
+  state.inflight = ctrl;
+  ui.loading.hidden = false;
+  ui.traceBtn.disabled = true;
+  try {
+    const raw = await generateJson(
+      apiKey,
+      { model: state.model, system: SYSTEM_INSTRUCTION, prompt: buildPrompt(buildPath(trace, names)), schema: BREAKDOWN_SCHEMA },
+      { signal: ctrl.signal }
+    );
+    // The parent may have been revised from the chat meanwhile; only keep the answer if
+    // its bar still exists (setLevel derives amounts from the current tree either way).
+    if (buildPath(trace, names)) setLevel(trace, names, raw);
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    if (trace === state.trace && key === pathKey(state.names)) setText(ui.nodeError, err.message || String(err));
+    return;
+  } finally {
+    if (state.inflight === ctrl) {
+      state.inflight = null;
+      ui.loading.hidden = true;
+      ui.traceBtn.disabled = false;
+    }
+  }
+  if (trace === state.trace && key === pathKey(state.names)) renderCurrent();
+}
 
-  setText(ui.nodeSummary, data.summary);
-  setText(ui.caveat, data.caveat);
+/** Render the viewed level from the tree (no network). Safe to call after any tree change. */
+function renderCurrent() {
+  const path = buildPath(state.trace, state.names);
+  const level = state.trace.levels.get(pathKey(state.names));
+  const currency = state.trace.root.currency;
+
+  renderBreadcrumb(path);
+  ui.nodeTitle.textContent = levelTitle(path);
+  setText(ui.nodeError, "");
+  ui.tooltip.hidden = true;
+
+  const data = level?.data;
+  setText(ui.nodeSummary, data?.summary);
+  setText(ui.caveat, data?.caveat);
+  setText(ui.nodeRevision, level?.lastChange ? `Updated from the conversation: ${level.lastChange.reason}` : "");
+  if (!data) {
+    ui.chart.replaceChildren();
+    ui.chartHint.hidden = true;
+    ui.tableView.hidden = true;
+    return;
+  }
   renderChart(ui.chart, data.items, currency, { onSelect: drillInto, tooltip: ui.tooltip });
   renderTable(ui.tableBody, data.items, currency);
   ui.tableView.hidden = false;
   ui.chartHint.hidden = !data.items.some((it) => it.drillable);
 }
 
-function renderBreadcrumb() {
-  const currency = state.path[0].currency;
+function renderBreadcrumb(path) {
+  const currency = path[0].currency ?? state.trace.root.currency;
   ui.breadcrumb.replaceChildren(
-    ...state.path.map((n, i) => {
+    ...path.map((n, i) => {
       const li = document.createElement("li");
       const label = `${n.name} (${formatMoney(n.amount, currency)})`;
-      if (i === state.path.length - 1) {
+      if (i === path.length - 1) {
         const span = document.createElement("span");
         span.setAttribute("aria-current", "page");
         span.textContent = label;
@@ -267,10 +296,173 @@ function renderBreadcrumb() {
         const b = document.createElement("button");
         b.type = "button";
         b.textContent = label;
-        b.addEventListener("click", () => jumpTo(i));
+        b.addEventListener("click", () => jumpTo(state.names.slice(0, i)));
         li.append(b);
       }
       return li;
     })
   );
+}
+
+// ---------------------------------------------------------------- Follow-up questions
+const pathLabel = (names) => ["Your purchase", ...names].join(" › ");
+
+function resetChat() {
+  state.chat.inflight?.abort();
+  state.chat = newChat();
+  ui.chatLog.replaceChildren();
+  ui.chatLoading.hidden = true;
+  ui.chatSend.disabled = false;
+  ui.chatNew.hidden = true;
+  setText(ui.chatError, "");
+}
+ui.chatNew.addEventListener("click", () => {
+  resetChat();
+  ui.chatInput.focus();
+});
+
+ui.chatInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    ui.chatForm.requestSubmit();
+  }
+});
+
+ui.chatForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const question = ui.chatInput.value.trim();
+  if (!question || !state.trace || state.chat.inflight) return;
+  if (!apiKey) {
+    setText(ui.chatError, "Enter your Gemini API key first.");
+    return;
+  }
+  const trace = state.trace;
+  const chat = state.chat;
+  const req = buildChatRequest(trace, state.names, chat.history, question);
+
+  setText(ui.chatError, "");
+  ui.chatInput.value = "";
+  const userMsg = appendMessage("user", question);
+  ui.chatNew.hidden = false;
+  const ctrl = new AbortController();
+  chat.inflight = ctrl;
+  ui.chatLoading.hidden = false;
+  ui.chatSend.disabled = true;
+  try {
+    const raw = await generateJson(
+      apiKey,
+      { model: state.model, system: req.system, contents: req.contents, schema: req.schema },
+      { signal: ctrl.signal }
+    );
+    if (chat !== state.chat || trace !== state.trace) return;
+    const reply = normalizeChatResponse(raw, req.ids);
+
+    let result = null;
+    let before = null;
+    if (reply.revisions.length) {
+      before = { levels: snapshotLevels(trace), names: [...state.names] };
+      result = applyRevisions(trace, reply.revisions, state.names);
+      if (result.applied.length) showUpdatedTree(result.viewNames);
+    }
+    chat.history.push({ role: "user", text: question }, { role: "model", text: historyTextForReply(reply.answer, result) });
+    renderReply(reply.answer, result, before, chat.history.length - 1);
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    if (chat !== state.chat) return;
+    userMsg.classList.add("failed");
+    setText(ui.chatError, err.message || String(err));
+    if (!ui.chatInput.value) ui.chatInput.value = question; // let the user retry
+  } finally {
+    if (chat.inflight === ctrl) {
+      chat.inflight = null;
+      ui.chatLoading.hidden = true;
+      ui.chatSend.disabled = false;
+    }
+  }
+});
+
+/** Re-render after the tree changed under the viewed level (revision or undo). */
+function showUpdatedTree(viewNames) {
+  const sameView = pathKey(viewNames) === pathKey(state.names);
+  state.names = viewNames;
+  // loadCurrentNode aborts any in-flight level request, so only use it when needed.
+  if (sameView && (state.inflight || state.trace.levels.get(pathKey(viewNames))?.data)) renderCurrent();
+  else loadCurrentNode();
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text; // model text is never parsed as HTML
+  return node;
+}
+
+function appendMessage(role, text) {
+  const li = el("li", `msg ${role}`);
+  li.append(el("div", "msg-who", role === "user" ? "You" : "Gemini"), el("p", "msg-text", text));
+  ui.chatLog.append(li);
+  li.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  return li;
+}
+
+function renderReply(answer, result, before, historyIndex) {
+  const li = appendMessage("model", answer);
+  if (!result) return;
+
+  if (result.applied.length) {
+    const box = el("div", "update");
+    box.append(el("div", "update-head", `Updated ${result.applied.length === 1 ? "1 level" : `${result.applied.length} levels`}`));
+    const list = el("ul");
+    for (const a of result.applied) {
+      const item = el("li");
+      const link = el("button", "link", a.title);
+      link.type = "button";
+      link.addEventListener("click", () => jumpTo(validPrefix(state.trace, a.names)));
+      item.append(link, el("div", "update-reason", a.reason));
+      const changes = [
+        ...a.changed.map((c) => `${c.name}: ${formatPercent(c.from)} → ${formatPercent(c.to)}`),
+        ...a.added.map((c) => `Added ${c.name} (${formatPercent(c.share)})`),
+        ...a.removed.map((n) => `Removed ${n}`),
+        ...a.renamed.map((r) => `Renamed ${r.from} → ${r.to}`),
+      ];
+      if (changes.length) {
+        const ul = el("ul", "update-changes");
+        ul.append(...changes.map((c) => el("li", null, c)));
+        item.append(ul);
+      }
+      list.append(item);
+    }
+    box.append(list);
+    if (result.recalculated) {
+      box.append(el("p", "hint", `Amounts in ${result.recalculated} deeper ${result.recalculated === 1 ? "level were" : "levels were"} recalculated to match.`));
+    }
+    if (result.droppedLevels) {
+      box.append(el("p", "hint", `${result.droppedLevels} drilled-down ${result.droppedLevels === 1 ? "level was" : "levels were"} removed because the bar above no longer exists.`));
+    }
+    const undo = el("button", "link undo", "Undo these updates");
+    undo.type = "button";
+    undo.addEventListener("click", () => undoUpdate());
+    box.append(undo);
+    li.append(box);
+
+    state.chat.undo?.button.replaceWith(el("span", "hint", "Undo is only available for the latest update."));
+    state.chat.undo = { ...before, historyIndex, button: undo };
+  }
+  for (const s of result.skipped) {
+    li.append(el("p", "hint", `Couldn't apply a proposed update to "${pathLabel(s.names)}": ${s.why}`));
+  }
+}
+
+function undoUpdate() {
+  const u = state.chat.undo;
+  if (!u) return;
+  state.trace.levels = u.levels;
+  const turn = state.chat.history[u.historyIndex];
+  if (turn) turn.text += "\n[The user undid these updates; the tree is back to how it was before them.]";
+  u.button.replaceWith(el("span", "hint", "Updates undone."));
+  state.chat.undo = null;
+  // Stay where the user is if that level exists in the restored tree; otherwise go back
+  // to where they were before the update (e.g. the update had renamed the viewed bar).
+  const here = validPrefix(state.trace, state.names);
+  showUpdatedTree(here.length === state.names.length ? here : validPrefix(state.trace, u.names));
 }

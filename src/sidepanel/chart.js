@@ -14,6 +14,13 @@ function el(tag, attrs = {}, text) {
  * Bars are scaled to the largest share so small destinations stay visible;
  * every bar carries its exact % and absolute amount at the tip.
  */
+/** "was 4.4%" / "new" marker for items changed by the latest revision of their level. */
+export function changeNote(it) {
+  if (it.isNew) return "new";
+  if (it.prevShare != null) return `was ${formatPercent(it.prevShare)}`;
+  return "";
+}
+
 export function renderChart(container, items, currency, { onSelect, tooltip }) {
   container.replaceChildren();
   const max = Math.max(...items.map((it) => it.share), 1);
@@ -26,7 +33,7 @@ export function renderChart(container, items, currency, { onSelect, tooltip }) {
       class: "bar-row",
       role: "listitem",
       "data-drillable": String(it.drillable),
-      "aria-label": `${it.name}: ${pct}, ${money}. ${it.explanation}${
+      "aria-label": `${it.name}: ${pct}${changeNote(it) ? ` (${changeNote(it)})` : ""}, ${money}. ${it.explanation}${
         it.drillable ? " Activate to see where this money goes." : ""
       }`,
     });
@@ -43,6 +50,7 @@ export function renderChart(container, items, currency, { onSelect, tooltip }) {
     track.append(bar);
     const value = el("div", { class: "bar-value" });
     value.append(el("strong", {}, pct), el("span", {}, money));
+    if (changeNote(it)) value.append(el("em", { class: "bar-was" }, changeNote(it)));
     plot.append(track, value);
 
     row.append(label, plot);
@@ -65,7 +73,9 @@ export function renderChart(container, items, currency, { onSelect, tooltip }) {
 function showTooltip(tooltip, it, pct, money, x, y) {
   tooltip.replaceChildren(
     el("div", { class: "tt-title" }, it.name),
-    el("div", { class: "tt-value" }, `${pct} · ${money}${it.confidence ? ` · ${it.confidence} confidence` : ""}`),
+    el("div", { class: "tt-value" }, `${pct} · ${money}${it.confidence ? ` · ${it.confidence} confidence` : ""}${
+      changeNote(it) ? ` · ${changeNote(it)}` : ""
+    }`),
     el("div", { class: "tt-body" }, it.explanation || "")
   );
   tooltip.hidden = false;
@@ -83,7 +93,7 @@ export function renderTable(tbody, items, currency) {
     const tr = el("tr");
     tr.append(
       el("td", {}, it.name),
-      el("td", { class: "num" }, formatPercent(it.share)),
+      el("td", { class: "num" }, changeNote(it) ? `${formatPercent(it.share)} (${changeNote(it)})` : formatPercent(it.share)),
       el("td", { class: "num" }, formatMoney(it.amount, currency)),
       el("td", {}, it.confidence || "")
     );

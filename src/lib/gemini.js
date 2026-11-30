@@ -65,19 +65,27 @@ export function pickDefaultModel(models) {
   return models[0].id;
 }
 
-/** Call generateContent with a JSON response schema and return the parsed object. */
+/**
+ * Call generateContent with a JSON response schema and return the parsed object.
+ * Pass either `prompt` (a single user turn) or `contents`, a multi-turn conversation as
+ * [{ role: "user" | "model", text }, ...] ending with a user turn. The REST API is
+ * stateless, so a "session" is continued by resending the earlier turns.
+ */
 export async function generateJson(
   apiKey,
-  { model, system, prompt, schema, temperature = 0.4 },
+  { model, system, prompt, contents, schema, temperature = 0.4 },
   { fetchImpl = fetch, signal } = {}
 ) {
+  const turns = contents
+    ? contents.map((t) => ({ role: t.role === "model" ? "model" : "user", parts: [{ text: String(t.text) }] }))
+    : [{ role: "user", parts: [{ text: prompt }] }];
   const res = await fetchImpl(`${API_BASE}/models/${encodeURIComponent(model)}:generateContent`, {
     method: "POST",
     headers: headers(apiKey),
     signal,
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: system }] },
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      contents: turns,
       generationConfig: { responseMimeType: "application/json", responseSchema: schema, temperature },
     }),
   });

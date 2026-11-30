@@ -45,14 +45,42 @@
       ],
     },
   };
+  // Follow-up questions: questions mentioning "fee" revise the top level (L0); others just answer.
+  const chatReply = (prompt) => {
+    const question = prompt.split("User question: ").at(-1);
+    if (!/fee/i.test(question)) {
+      return {
+        answer:
+          "Amazon's split comes from its FY2024 10-K segment data (company-specific). The employee share is inferred from reported headcount and average pay, so treat it as an estimate.",
+        revisions: [],
+      };
+    }
+    return {
+      answer:
+        "Amazon's published FBA fee for a small standard item is about $3.50, lower than the ~$5 assumed earlier, so Amazon's share is closer to 30%. I updated the top level.",
+      revisions: [
+        {
+          level: "L0",
+          reason: "FBA fee for this size tier is ~$3.50, not ~$5.",
+          items: [
+            { ...responses.root.items[0], share: 56 },
+            { ...responses.root.items[1], share: 30, explanation: "15% referral fee, ~$3.50 FBA fee and typical sponsored-ad spend." },
+            ...responses.root.items.slice(2),
+          ],
+        },
+      ],
+    };
+  };
   window.fetch = async (url, init) => {
     await new Promise((r) => setTimeout(r, 400));
     const ok = (body) => ({ ok: true, status: 200, json: async () => body });
     if (String(url).includes("/models?")) {
       return ok({ models: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"].map((n) => ({ name: `models/${n}`, supportedGenerationMethods: ["generateContent"] })) });
     }
-    const prompt = JSON.parse(init.body).contents[0].parts[0].text;
-    const body = prompt.includes("FIRST-LEVEL") ? responses.root : responses.amazon;
+    const prompt = JSON.parse(init.body).contents.at(-1).parts[0].text;
+    let body;
+    if (prompt.includes("<breakdown_tree>")) body = chatReply(prompt);
+    else body = prompt.includes("FIRST-LEVEL") ? responses.root : responses.amazon;
     return ok({ candidates: [{ content: { parts: [{ text: JSON.stringify(body) }] } }] });
   };
 })();

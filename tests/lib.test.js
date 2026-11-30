@@ -1,7 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { formatMoney, formatPercent, guessCurrency, parsePrice } from "../src/lib/money.js";
-import { MAX_ITEMS, OTHER_NAME, buildPrompt, normalizeBreakdown } from "../src/lib/breakdown.js";
+import {
+  MAX_ITEMS,
+  OTHER_NAME,
+  accountedDestinations,
+  buildPrompt,
+  entityKey,
+  normalizeBreakdown,
+} from "../src/lib/breakdown.js";
 import { generateJson, listModels, pickDefaultModel } from "../src/lib/gemini.js";
 
 test("parsePrice handles common formats", () => {
@@ -111,6 +118,103 @@ test("buildPrompt describes root and drill-down chain", () => {
   ]);
   assert.match(p2, /2\. -> Amazon: \$12\.00 \(30% of step 1\)/);
   assert.match(p2, /reached "Jeff Bezos"/);
+});
+
+test("entityKey matches the same recipient across wording variants", () => {
+  assert.equal(entityKey("Kim Kardashian"), "kim kardashian");
+  assert.equal(entityKey("Kim Kardashian (co-founder, ~30% stake)"), "kim kardashian");
+  assert.equal(entityKey("Kim Kardashian - founder pay"), "kim kardashian");
+  assert.equal(entityKey("Amazon.com, Inc."), "amazon com");
+  assert.equal(entityKey("The Coca-Cola Company"), "coca cola");
+  assert.equal(entityKey("Beyoncé"), entityKey("Beyonce"));
+  assert.notEqual(entityKey("Amazon employees (wages & benefits)"), entityKey("Amazon"));
+  assert.notEqual(entityKey("Skims operating costs"), entityKey("Skims"));
+});
+
+// Regression: level 1 paid Kim Kardashian $3 of a $68 Skims purchase, then drilling into the
+// sibling "Skims operating costs" paid her another $5.
+const skimsLevel1 = normalizeBreakdown(
+  {
+    items: [
+      { name: "Skims operating costs", share: 45, confidence: "medium" },
+      { name: "Contract manufacturers", share: 30, confidence: "medium" },
+      { name: "Kim Kardashian (co-founder)", share: 4.4, confidence: "low" },
+      { name: "Payment processors", share: 3, confidence: "medium" },
+    ],
+  },
+  68
+);
+const skimsPath = (drillName) => {
+  const item = skimsLevel1.items.find((i) => i.name === drillName);
+  return [
+    { name: "Your purchase", amount: 68, currency: "USD", purchase: { title: "Skims Fits Everybody Bodysuit", siteName: "Skims" } },
+    {
+      name: item.name,
+      amount: item.amount,
+      share: item.share,
+      siblings: skimsLevel1.items.filter((i) => i !== item && i.drillable).map(({ name, amount, share }) => ({ name, amount, share })),
+    },
+  ];
+};
+
+test("drill-down prompt lists sibling destinations as already accounted for", () => {
+  const path = skimsPath("Skims operating costs");
+  const accounted = accountedDestinations(path);
+  assert.deepEqual(
+    accounted.map((a) => a.name),
+    ["Contract manufacturers", "Kim Kardashian (co-founder)", "Payment processors"]
+  );
+  assert.ok(!accounted.some((a) => a.name === OTHER_NAME));
+  const p = buildPrompt(path);
+  assert.match(p, /Already accounted for/);
+  assert.match(p, /- Kim Kardashian \(co-founder\): \$2\.99 \(4\.4% of step 1\)/);
+  assert.match(p, /Do NOT list any of these again/);
+  // First drill level from the root has no siblings block when nothing was alongside it.
+  assert.doesNotMatch(buildPrompt([path[0], { ...path[1], siblings: [] }]), /Already accounted for/);
+});
+
+test("drill-down never pays an already-counted sibling again", () => {
+  const path = skimsPath("Skims operating costs");
+  const opex = normalizeBreakdown(
+    {
+      items: [
+        { name: "Skims employees (wages & benefits)", share: 40, explanation: "staff", confidence: "medium" },
+        { name: "Marketing & influencer agencies", share: 30, explanation: "ads", confidence: "medium" },
+        { name: "Kim Kardashian (founder compensation)", share: 16.3, explanation: "profit share", confidence: "low" },
+        { name: "Warehouse & logistics vendors", share: 10, explanation: "3PL", confidence: "medium" },
+      ],
+    },
+    path[1].amount,
+    { exclude: accountedDestinations(path) }
+  );
+  assert.ok(!opex.items.some((i) => entityKey(i.name) === "kim kardashian"), "Kim must not reappear");
+  const other = opex.items.at(-1);
+  assert.equal(other.name, OTHER_NAME);
+  assert.equal(other.drillable, false);
+  assert.ok(Math.abs(other.share - (16.3 + 3.7)) < 1e-9, "folded share stays in the total, unattributed");
+  assert.match(other.explanation, /Kim Kardashian \(co-founder\).*already counted/);
+  const sum = opex.items.reduce((s, i) => s + i.amount, 0);
+  assert.ok(Math.abs(sum - path[1].amount) < 1e-9, "level still adds up to the parent amount");
+});
+
+test("accountedDestinations collects siblings from every ancestor level", () => {
+  const path = [
+    { name: "Your purchase", amount: 100, currency: "USD", purchase: {} },
+    { name: "Amazon", amount: 30, share: 30, siblings: [{ name: "Seller", amount: 60, share: 60 }] },
+    {
+      name: "Shareholders (retained profit)",
+      amount: 3,
+      share: 10,
+      siblings: [
+        { name: "Jeff Bezos", amount: 0.3, share: 1 },
+        { name: "seller", amount: 1, share: 3.3 }, // duplicate of a level-1 sibling
+        { name: "Amazon (AWS)", amount: 1, share: 3.3 }, // collides with a chain node: ambiguous, skipped
+      ],
+    },
+  ];
+  const accounted = accountedDestinations(path);
+  assert.deepEqual(accounted.map((a) => [a.name, a.step]), [["Seller", 1], ["Jeff Bezos", 2]]);
+  assert.match(buildPrompt(path), /- Jeff Bezos: \$0\.3 \(1% of step 2\)/);
 });
 
 test("pickDefaultModel prefers newest stable flash", () => {

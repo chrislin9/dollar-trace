@@ -9,7 +9,8 @@ import {
   entityKey,
   normalizeBreakdown,
 } from "../src/lib/breakdown.js";
-import { generateJson, listModels, pickDefaultModel } from "../src/lib/gemini.js";
+import { errorFromResponse, generateJson, listModels } from "../src/lib/gemini.js";
+import { pickDefaultModel } from "../src/lib/models.js";
 
 test("parsePrice handles common formats", () => {
   assert.equal(parsePrice("$1,299.99"), 1299.99);

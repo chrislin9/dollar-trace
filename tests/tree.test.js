@@ -18,6 +18,7 @@ import {
   describeTree,
   historyTextForReply,
   normalizeChatResponse,
+  normalizeSources,
 } from "../src/lib/chat.js";
 import { generateJson } from "../src/lib/gemini.js";
 
@@ -209,18 +210,62 @@ test("buildChatRequest continues the conversation with a fresh tree snapshot", (
   const trace = skimsTrace();
   const history = Array.from({ length: MAX_HISTORY_MESSAGES + 3 }, (_, i) => ({ role: i % 2 ? "model" : "user", text: `t${i}` }));
   const req = buildChatRequest(trace, ["Skims operating costs"], history, "How do we know opex is 45%?");
-  assert.equal(req.contents[0].role, "user", "history is trimmed to start on a user turn");
-  assert.ok(req.contents.length <= MAX_HISTORY_MESSAGES + 1);
+  assert.deepEqual(req.contents.slice(0, 3).map((t) => t.role), ["user", "model", "user"], "history starts on a user turn");
+  assert.ok(req.contents.length <= MAX_HISTORY_MESSAGES + 3);
   assert.equal(req.contents.at(-2).text, `t${MAX_HISTORY_MESSAGES + 2}`);
+
+  // Reference material comes first, away from the question.
+  const reference = req.contents[0].text;
+  assert.match(reference, /<shopping_page_data>[\s\S]*Skims bodysuit[\s\S]*<\/shopping_page_data>/);
+  assert.match(reference, /<breakdown_tree>[\s\S]*\[L2\][\s\S]*<\/breakdown_tree>/);
+
   const last = req.contents.at(-1);
   assert.equal(last.role, "user");
-  assert.match(last.text, /<shopping_page_data>[\s\S]*Skims bodysuit[\s\S]*<\/shopping_page_data>/);
-  assert.match(last.text, /<breakdown_tree>[\s\S]*\[L2\][\s\S]*<\/breakdown_tree>/);
-  assert.match(last.text, /The user is looking at \[L1\]/);
-  assert.match(last.text, /User question: How do we know opex is 45%\?$/);
+  assert.doesNotMatch(last.text, /shopping_page_data|breakdown_tree|Skims bodysuit/);
+  assert.equal(last.text, "(Asked while viewing: [L1] Your purchase > Skims operating costs)\nHow do we know opex is 45%?");
   assert.match(req.system, /industry benchmarks or averages of comparable companies/);
+  assert.match(req.system, /"that website"/);
   assert.deepEqual(req.schema.properties.revisions.items.properties.level.enum, ["L0", "L1", "L2"]);
-  assert.deepEqual(buildChatSchema(["L0"]).required, ["answer", "revisions"]);
+  assert.deepEqual(buildChatSchema(["L0"]).required, ["answer", "sources", "revisions"]);
+});
+
+test("follow-ups about a cited source keep it next to the question", () => {
+  // The conversation from the bug report: a source is cited, then "that website" is asked about.
+  const trace = skimsTrace();
+  const history = [
+    { role: "user", text: "Did these tariffs exist before Trump?", viewing: "Your purchase > Contract manufacturers" },
+    {
+      role: "model",
+      text: historyTextForReply("Yes, the base rates predate 2018.", null, [
+        { name: "Harmonized Tariff Schedule archive (USITC)", url: "https://hts.usitc.gov/", where: "Archive of past editions by year." },
+      ]),
+    },
+  ];
+  const req = buildChatRequest(trace, ["Contract manufacturers"], history, "Where on that website can I find historical tariff rates?");
+  const texts = req.contents.map((t) => t.text);
+  assert.match(texts.at(-3), /^\(Asked while viewing: Your purchase > Contract manufacturers\)\nDid these tariffs/);
+  assert.match(texts.at(-2), /\[Sources cited: Harmonized Tariff Schedule archive \(USITC\) \(https:\/\/hts\.usitc\.gov\/\): Archive/);
+  assert.match(texts.at(-1), /Where on that website/);
+  // The store appears only in the opening reference turn, not between the source and the question.
+  assert.deepEqual(texts.map((t, i) => (/Skims bodysuit/.test(t) ? i : -1)).filter((i) => i >= 0), [0]);
+});
+
+test("normalizeSources keeps usable sources only", () => {
+  assert.deepEqual(
+    normalizeSources([
+      { name: " HTS archive ", url: "https://hts.usitc.gov/", where: " By year " },
+      { name: "Bad URL", url: "javascript:alert(1)", where: "x" },
+      { name: "", url: "https://x.example", where: "no name" },
+      { name: "No URL", where: "Search 'tariff'" },
+    ]),
+    [
+      { name: "HTS archive", url: "https://hts.usitc.gov/", where: "By year" },
+      { name: "Bad URL", url: "", where: "x" },
+      { name: "No URL", url: "", where: "Search 'tariff'" },
+    ]
+  );
+  assert.deepEqual(normalizeSources("nope"), []);
+  assert.equal(normalizeSources(Array.from({ length: 9 }, (_, i) => ({ name: `s${i}` }))).length, 5);
 });
 
 test("normalizeChatResponse maps level IDs and drops junk", () => {
@@ -241,6 +286,7 @@ test("normalizeChatResponse maps level IDs and drops junk", () => {
   assert.deepEqual(out.revisions.map((r) => [r.level, r.names, r.reason]), [["L1", ["A"], "second"]]);
   assert.throws(() => normalizeChatResponse({ answer: " ", revisions: [] }, ids));
   assert.deepEqual(normalizeChatResponse({ answer: "ok" }, ids).revisions, []);
+  assert.deepEqual(normalizeChatResponse({ answer: "ok" }, ids).sources, []);
 });
 
 test("historyTextForReply records applied updates for later turns", () => {
@@ -248,6 +294,10 @@ test("historyTextForReply records applied updates for later turns", () => {
   assert.equal(
     historyTextForReply("A", { applied: [{ title: "Where your $68.00 goes", reason: "New 10-K." }] }),
     "A\n\n[Updated the tree: Where your $68.00 goes: New 10-K.]"
+  );
+  assert.equal(
+    historyTextForReply("A", null, [{ name: "USITC DataWeb", url: "", where: "Tariff by year" }]),
+    "A\n\n[Sources cited: USITC DataWeb: Tariff by year]"
   );
 });
 

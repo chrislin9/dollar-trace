@@ -266,3 +266,10 @@ button.link {
 .update .undo { margin-top: 6px; }
 .chat-form { display: flex; gap: 8px; align-items: flex-end; margin-top: 10px; }
 .chat-form textarea { flex: 1 1 auto; resize: vertical; min-height: 38px; }
+
+.sources { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 12px; }
+.sources-head { font-weight: 600; margin-bottom: 4px; }
+.sources ul { margin: 0; padding-left: 16px; }
+.sources li + li { margin-top: 4px; }
+.sources a { overflow-wrap: anywhere; }
+.source-where { color: var(--text-secondary); }

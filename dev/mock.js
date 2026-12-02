@@ -46,18 +46,26 @@
     },
   };
   // Follow-up questions: questions mentioning "fee" revise the top level (L0); others just answer.
-  const chatReply = (prompt) => {
-    const question = prompt.split("User question: ").at(-1);
+  const chatReply = (question) => {
     if (!/fee/i.test(question)) {
       return {
         answer:
           "Amazon's split comes from its FY2024 10-K segment data (company-specific). The employee share is inferred from reported headcount and average pay, so treat it as an estimate.",
+        sources: [
+          {
+            name: "Amazon.com, Inc. Form 10-K for fiscal 2024 (SEC EDGAR)",
+            url: "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001018724&type=10-K",
+            where: "Item 8, Note 10 (Segment Information) for segment revenue and operating expenses.",
+          },
+          { name: "Amazon 2024 Sustainability Report", url: "", where: "Workforce section, for headcount by region." },
+        ],
         revisions: [],
       };
     }
     return {
       answer:
         "Amazon's published FBA fee for a small standard item is about $3.50, lower than the ~$5 assumed earlier, so Amazon's share is closer to 30%. I updated the top level.",
+      sources: [{ name: "Amazon Seller Central: FBA fulfillment fee rate card", url: "", where: "Search 'FBA fulfillment fees' in Seller Central help; see the small standard-size table." }],
       revisions: [
         {
           level: "L0",
@@ -71,15 +79,35 @@
       ],
     };
   };
+  // Model availability, to exercise Auto: 2.5 Flash is overloaded for its first request,
+  // 2.5 Pro has no free tier, and 2.0 Flash is closed to new users.
+  let flashCalls = 0;
+  const modelError = (model) => {
+    if (model === "gemini-2.5-flash" && flashCalls++ === 0) return [503, { message: "The model is overloaded. Please try again later.", status: "UNAVAILABLE" }];
+    if (model === "gemini-2.5-pro") return [429, { message: "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0, model: gemini-2.5-pro" }];
+    if (model === "gemini-2.0-flash") return [404, { message: "This model models/gemini-2.0-flash is no longer available to new users." }];
+    return null;
+  };
+  const MODELS = [
+    ["gemini-2.5-flash", "Gemini 2.5 Flash"],
+    ["gemini-2.5-pro", "Gemini 2.5 Pro"],
+    ["gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite"],
+    ["gemini-3-flash-preview", "Gemini 3 Flash Preview"],
+    ["gemini-2.0-flash", "Gemini 2.0 Flash"],
+  ];
   window.fetch = async (url, init) => {
     await new Promise((r) => setTimeout(r, 400));
     const ok = (body) => ({ ok: true, status: 200, json: async () => body });
     if (String(url).includes("/models?")) {
-      return ok({ models: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"].map((n) => ({ name: `models/${n}`, supportedGenerationMethods: ["generateContent"] })) });
+      return ok({ models: MODELS.map(([n, displayName]) => ({ name: `models/${n}`, displayName, supportedGenerationMethods: ["generateContent"] })) });
     }
-    const prompt = JSON.parse(init.body).contents.at(-1).parts[0].text;
+    const model = decodeURIComponent(String(url).match(/models\/([^:]+):/)[1]);
+    const failure = modelError(model);
+    if (failure) return { ok: false, status: failure[0], json: async () => ({ error: failure[1] }) };
+    const contents = JSON.parse(init.body).contents;
+    const prompt = contents.at(-1).parts[0].text;
     let body;
-    if (prompt.includes("<breakdown_tree>")) body = chatReply(prompt);
+    if (contents[0].parts[0].text.includes("<breakdown_tree>")) body = chatReply(prompt);
     else body = prompt.includes("FIRST-LEVEL") ? responses.root : responses.amazon;
     return ok({ candidates: [{ content: { parts: [{ text: JSON.stringify(body) }] } }] });
   };

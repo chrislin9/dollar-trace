@@ -1,7 +1,18 @@
 import { extractProductInfo } from "../extract.js";
 import { BREAKDOWN_SCHEMA, SYSTEM_INSTRUCTION, buildPrompt } from "../lib/breakdown.js";
-import { buildChatRequest, historyTextForReply, normalizeChatResponse } from "../lib/chat.js";
-import { generateJson, listModels, pickDefaultModel } from "../lib/gemini.js";
+import { buildChatRequest, historyTextForReply, normalizeChatResponse, viewingLabel } from "../lib/chat.js";
+import { generateJson, listModels } from "../lib/gemini.js";
+import {
+  AUTO,
+  ModelHealth,
+  autoCandidates,
+  describeFailure,
+  groupModels,
+  modelBlurb,
+  modelTag,
+  pickDefaultModel,
+  runWithFallback,
+} from "../lib/models.js";
 import { formatMoney, formatPercent, guessCurrency, parsePrice } from "../lib/money.js";
 import { applyRevisions, buildPath, createTrace, levelTitle, pathKey, setLevel, snapshotLevels, validPrefix } from "../lib/tree.js";
 import { renderChart, renderTable } from "./chart.js";
@@ -14,7 +25,9 @@ import { renderChart, renderTable } from "./chart.js";
 let apiKey = null;
 
 const state = {
-  model: null,
+  model: AUTO, // AUTO or a model id the user picked
+  models: [], // text models this key can list: [{ id, label }]
+  health: new ModelHealth(), // what went wrong with which model this session (reset with the key)
   purchase: null, // scraped/edited product info
   trace: null, // money tree for the current trace (in memory only; replaced on each new trace)
   names: [], // drilled path being viewed: [] = top level, ["Amazon"] = below the Amazon bar, ...
@@ -40,6 +53,8 @@ const ui = {
   keyForget: $("key-forget"),
   keyError: $("key-error"),
   modelSelect: $("model-select"),
+  modelHint: $("model-hint"),
+  modelNote: $("model-note"),
   rescan: $("rescan"),
   scanStatus: $("scan-status"),
   purchaseForm: $("purchase-form"),
@@ -105,25 +120,112 @@ ui.keyForget.addEventListener("click", () => {
   state.inflight?.abort();
   state.chat.inflight?.abort();
   ui.modelSelect.replaceChildren();
+  state.models = [];
+  setText(ui.modelNote, "");
   ui.keyActive.hidden = true;
   ui.keyForm.hidden = false;
   ui.keyInput.focus();
 });
 
+// ---------------------------------------------------------------- Model choice
+// "Auto" (the default) tries the best-ranked model first and moves on when one is busy,
+// rate-limited, or not available to this key; see lib/models.js.
 function populateModels(models) {
-  ui.modelSelect.replaceChildren(
-    ...models.map((m) => {
-      const opt = document.createElement("option");
-      opt.value = m.id;
-      opt.textContent = m.id;
-      opt.title = m.label;
-      return opt;
-    })
-  );
-  state.model = pickDefaultModel(models);
-  ui.modelSelect.value = state.model;
+  state.models = models;
+  state.health = new ModelHealth(); // a new key may have different access and quota
+  state.model = AUTO;
+  setText(ui.modelNote, "");
+  renderModelOptions();
 }
-ui.modelSelect.addEventListener("change", () => (state.model = ui.modelSelect.value));
+
+function renderModelOptions() {
+  const { recommended, preview, older } = groupModels(state.models);
+  const auto = document.createElement("option");
+  auto.value = AUTO;
+  auto.textContent = "Auto: best available (recommended)";
+  const option = (d) => {
+    const opt = document.createElement("option");
+    opt.value = d.id;
+    const status = state.health.status(d.id);
+    const tag = modelTag(d.id);
+    let text = tag ? `${d.label} · ${tag}` : d.label;
+    if (status?.until === Infinity) text += " (not available to your key)";
+    else if (status) text += " (busy, try again soon)";
+    opt.textContent = text;
+    opt.title = d.id;
+    opt.disabled = status?.until === Infinity && d.id !== state.model;
+    return opt;
+  };
+  const group = (label, list) => {
+    const g = document.createElement("optgroup");
+    g.label = label;
+    g.append(...list.map(option));
+    return g;
+  };
+  ui.modelSelect.replaceChildren(
+    auto,
+    ...[
+      ["Recommended", recommended],
+      ["Preview (newest, often busy)", preview],
+      ["Older (may be closed to new keys)", older],
+    ]
+      .filter(([, list]) => list.length)
+      .map(([label, list]) => group(label, list))
+  );
+  ui.modelSelect.value = state.model;
+  renderModelHint();
+}
+
+function renderModelHint() {
+  const id = state.model;
+  if (id === AUTO) {
+    const first = autoCandidates(state.models, state.health)[0] || pickDefaultModel(state.models);
+    setText(
+      ui.modelHint,
+      `Balances accuracy and speed. Starts with ${first} and switches automatically if a model is busy, rate-limited, or not available to your key.`
+    );
+    return;
+  }
+  const { older } = groupModels(state.models);
+  setText(ui.modelHint, modelBlurb(id, { older: older.some((d) => d.id === id) }));
+}
+
+ui.modelSelect.addEventListener("change", () => {
+  state.model = ui.modelSelect.value;
+  setText(ui.modelNote, "");
+  renderModelHint();
+});
+
+/**
+ * generateJson with the chosen model, or in Auto mode with fallback across models.
+ * Updates the dropdown afterwards so busy or unavailable models are marked.
+ */
+async function ask(params, signal) {
+  const auto = state.model === AUTO;
+  const candidates = auto ? autoCandidates(state.models, state.health) : [state.model];
+  try {
+    const { result, model, skipped } = await runWithFallback(
+      candidates,
+      (model) => generateJson(apiKey, { ...params, model }, { signal }),
+      {
+        health: state.health,
+        auto,
+        onSwitch: (skippedSoFar, next) =>
+          setText(ui.modelNote, `${describeFailure(skippedSoFar.at(-1).model, skippedSoFar.at(-1).kind)}. Trying ${next}…`),
+      }
+    );
+    if (auto) {
+      const why = skipped.map((s) => describeFailure(s.model, s.kind)).join("; ");
+      setText(ui.modelNote, `Last answer from ${model}${why ? ` (${why})` : ""}.`);
+    }
+    return result;
+  } catch (err) {
+    if (err.name !== "AbortError") setText(ui.modelNote, "");
+    throw err;
+  } finally {
+    renderModelOptions();
+  }
+}
 
 // ---------------------------------------------------------------- Page capture
 function applyCapture(record) {
@@ -232,10 +334,9 @@ async function loadCurrentNode() {
   ui.loading.hidden = false;
   ui.traceBtn.disabled = true;
   try {
-    const raw = await generateJson(
-      apiKey,
-      { model: state.model, system: SYSTEM_INSTRUCTION, prompt: buildPrompt(buildPath(trace, names)), schema: BREAKDOWN_SCHEMA },
-      { signal: ctrl.signal }
+    const raw = await ask(
+      { system: SYSTEM_INSTRUCTION, prompt: buildPrompt(buildPath(trace, names)), schema: BREAKDOWN_SCHEMA },
+      ctrl.signal
     );
     // The parent may have been revised from the chat meanwhile; only keep the answer if
     // its bar still exists (setLevel derives amounts from the current tree either way).
@@ -338,6 +439,7 @@ ui.chatForm.addEventListener("submit", async (e) => {
   }
   const trace = state.trace;
   const chat = state.chat;
+  const askedAt = viewingLabel(state.names);
   const req = buildChatRequest(trace, state.names, chat.history, question);
 
   setText(ui.chatError, "");
@@ -349,11 +451,7 @@ ui.chatForm.addEventListener("submit", async (e) => {
   ui.chatLoading.hidden = false;
   ui.chatSend.disabled = true;
   try {
-    const raw = await generateJson(
-      apiKey,
-      { model: state.model, system: req.system, contents: req.contents, schema: req.schema },
-      { signal: ctrl.signal }
-    );
+    const raw = await ask({ system: req.system, contents: req.contents, schema: req.schema }, ctrl.signal);
     if (chat !== state.chat || trace !== state.trace) return;
     const reply = normalizeChatResponse(raw, req.ids);
 
@@ -364,8 +462,11 @@ ui.chatForm.addEventListener("submit", async (e) => {
       result = applyRevisions(trace, reply.revisions, state.names);
       if (result.applied.length) showUpdatedTree(result.viewNames);
     }
-    chat.history.push({ role: "user", text: question }, { role: "model", text: historyTextForReply(reply.answer, result) });
-    renderReply(reply.answer, result, before, chat.history.length - 1);
+    chat.history.push(
+      { role: "user", text: question, viewing: askedAt },
+      { role: "model", text: historyTextForReply(reply.answer, result, reply.sources) }
+    );
+    renderReply(reply, result, before, chat.history.length - 1);
   } catch (err) {
     if (err.name === "AbortError") return;
     if (chat !== state.chat) return;
@@ -405,8 +506,32 @@ function appendMessage(role, text) {
   return li;
 }
 
-function renderReply(answer, result, before, historyIndex) {
+function renderSources(sources) {
+  const box = el("div", "sources");
+  box.append(el("div", "sources-head", "Sources"));
+  const list = el("ul");
+  for (const src of sources) {
+    const item = el("li");
+    if (src.url) {
+      const a = el("a", null, src.name); // text only; the URL was checked to be http(s)
+      a.href = src.url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.title = src.url;
+      item.append(a);
+    } else {
+      item.append(el("span", "source-name", src.name));
+    }
+    if (src.where) item.append(el("div", "source-where", src.where));
+    list.append(item);
+  }
+  box.append(list);
+  return box;
+}
+
+function renderReply({ answer, sources }, result, before, historyIndex) {
   const li = appendMessage("model", answer);
+  if (sources.length) li.append(renderSources(sources));
   if (!result) return;
 
   if (result.applied.length) {

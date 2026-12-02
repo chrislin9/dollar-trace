@@ -41,8 +41,10 @@
           </div>
           <label class="field">
             <span>Model</span>
-            <select id="model-select"></select>
+            <select id="model-select" aria-describedby="model-hint model-note"></select>
           </label>
+          <p id="model-hint" class="hint"></p>
+          <p id="model-note" class="hint" role="status" hidden></p>
         </div>
         <p id="key-error" class="error" role="alert" hidden></p>
       </section>

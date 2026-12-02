@@ -1,10 +1,22 @@
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
+/**
+ * `kind` says what went wrong, so callers can decide whether another model might work:
+ *  - "busy":        the model is overloaded or had a server error (high traffic); retry later
+ *  - "rate":        per-minute free-tier rate limit; retry after `retryAfterMs`
+ *  - "quota":       today's free-tier quota for this model is used up
+ *  - "no-free-tier": this model has no free-tier quota for this key (429 with "limit: 0")
+ *  - "unavailable": the key can't use this model (retired, closed to new users, no access)
+ *  - "auth":        the API key itself was rejected (no model will work)
+ *  - "error":       anything else (bad request, blocked prompt, malformed output, ...)
+ */
 export class GeminiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, { kind = "error", retryAfterMs = null } = {}) {
     super(message);
     this.name = "GeminiError";
     this.status = status;
+    this.kind = kind;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -14,20 +26,51 @@ function headers(apiKey) {
   return { "Content-Type": "application/json", "x-goog-api-key": apiKey };
 }
 
+const parseSeconds = (s) => {
+  const m = /^(\d+(?:\.\d+)?)s$/.exec(String(s || ""));
+  return m ? Math.ceil(Number(m[1]) * 1000) : null;
+};
+
+/** Map an error response to a GeminiError with a `kind` (exported for tests). */
+export function errorFromResponse(status, body) {
+  const err = body?.error || {};
+  const detail = err.message || "";
+  const details = Array.isArray(err.details) ? err.details : [];
+  const typed = (suffix) => details.filter((d) => String(d?.["@type"] || "").endsWith(suffix));
+  const retryAfterMs = parseSeconds(typed("RetryInfo")[0]?.retryDelay);
+  const quotaIds = typed("QuotaFailure").flatMap((d) => (d.violations || []).map((v) => String(v.quotaId || "")));
+  const make = (kind, message, extra = {}) => new GeminiError(message, status, { kind, ...extra });
+
+  if (status === 400 && /api key/i.test(detail)) return make("auth", "That API key was rejected by Gemini.");
+  if (status === 401) return make("auth", "That API key was rejected by Gemini.");
+  if (status === 404 || /no longer available|not available to new|not supported for generateContent|is not found/i.test(detail)) {
+    return make("unavailable", `This model isn't available to your key. ${detail}`.trim());
+  }
+  if (status === 403) {
+    // A key-wide denial (API disabled, key restricted) affects every model; a model-specific one doesn't.
+    return make(/model/i.test(detail) ? "unavailable" : "auth", `Access denied (403). ${detail}`.trim());
+  }
+  if (status === 429) {
+    if (/limit:\s*0\b/.test(detail)) return make("no-free-tier", "This model isn't included in the free tier for your key.");
+    if (quotaIds.some((q) => /PerDay/i.test(q)) || /per day|daily/i.test(detail)) {
+      return make("quota", "Today's free-tier quota for this model is used up.");
+    }
+    return make("rate", "Gemini rate limit reached (free tier). Wait a minute and try again.", { retryAfterMs });
+  }
+  if (status === 500 || status === 502 || status === 503 || status === 504) {
+    return make("busy", `The model is overloaded right now (Gemini ${status}). Try again shortly.`, { retryAfterMs });
+  }
+  return make("error", `Gemini error ${status}${detail ? `: ${detail}` : ""}`);
+}
+
 async function readError(res) {
-  let detail = "";
+  let body = null;
   try {
-    const body = await res.json();
-    detail = body?.error?.message || "";
+    body = await res.json();
   } catch {
     /* non-JSON error body */
   }
-  if (res.status === 400 && /api key/i.test(detail)) return new GeminiError("That API key was rejected by Gemini.", 400);
-  if (res.status === 403) return new GeminiError(`Access denied (403). ${detail}`.trim(), 403);
-  if (res.status === 429) {
-    return new GeminiError("Gemini rate limit reached (free tier). Wait a minute and try again.", 429);
-  }
-  return new GeminiError(`Gemini error ${res.status}${detail ? `: ${detail}` : ""}`, res.status);
+  return errorFromResponse(res.status, body);
 }
 
 const EXCLUDED_MODEL = /(embed|tts|image|imagen|audio|live|vision|robotics|aqa|learnlm|computer-use|veo|native)/i;
@@ -41,28 +84,6 @@ export async function listModels(apiKey, { fetchImpl = fetch, signal } = {}) {
     .filter((m) => (m.supportedGenerationMethods || []).includes("generateContent"))
     .map((m) => ({ id: String(m.name).replace(/^models\//, ""), label: m.displayName || m.name }))
     .filter((m) => m.id.startsWith("gemini") && !EXCLUDED_MODEL.test(m.id));
-}
-
-/**
- * Choose a sensible default: the newest stable "flash" model (fast and on the free
- * tier), then fall back to previews, then to anything.
- */
-export function pickDefaultModel(models) {
-  if (!models.length) return null;
-  const version = (id) => parseFloat((id.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || "0");
-  const unstable = (id) => /(preview|exp|latest|-\d{3,}$|thinking)/i.test(id);
-  const byNewest = (a, b) => version(b.id) - version(a.id) || a.id.length - b.id.length;
-  const tiers = [
-    (m) => /flash/.test(m.id) && !/lite/.test(m.id) && !unstable(m.id),
-    (m) => /flash/.test(m.id) && !unstable(m.id),
-    (m) => /flash/.test(m.id),
-    () => true,
-  ];
-  for (const tier of tiers) {
-    const hits = models.filter(tier).sort(byNewest);
-    if (hits.length) return hits[0].id;
-  }
-  return models[0].id;
 }
 
 /**

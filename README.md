@@ -19,7 +19,8 @@ based on public information.
 1. Open a product page (Amazon or any store that publishes standard product metadata).
 2. Click the **Dollar Trace** toolbar icon (or press **Alt+Shift+D**). The side panel opens and reads
    the product title, price, seller and brand from the page.
-3. Paste your API key and click **Use key**. Pick a model if you like (newest stable *flash* model is the default).
+3. Paste your API key and click **Use key**. Leave the model on **Auto** unless you want a specific one (see
+   [Choosing a model](#choosing-a-model)).
 4. Check or edit the detected details, then click **Trace my money**.
 5. Click bars to drill down; use the breadcrumb to go back. Results you've already seen are
    cached in memory, so going back doesn't make another API call.
@@ -40,7 +41,8 @@ If a page can't be read (browser pages, the Web Store, PDFs), type the details i
 | `src/background.js` | Toolbar click → opens the side panel and reads the page via `activeTab` |
 | `src/extract.js` | Function injected into the page: product fields only (Amazon selectors, JSON-LD, OpenGraph) |
 | `src/lib/breakdown.js` | Prompts, Gemini JSON response schema, and response normalization |
-| `src/lib/gemini.js` | Minimal Gemini REST client (`models.list`, `generateContent` with `responseSchema`) |
+| `src/lib/gemini.js` | Minimal Gemini REST client (`models.list`, `generateContent` with `responseSchema`); classifies errors (busy, rate limit, no free tier, unavailable) |
+| `src/lib/models.js` | Model descriptions, the order **Auto** tries models in, per-session model health, and fallback |
 | `src/lib/money.js` | Price parsing and currency formatting |
 | `src/lib/tree.js` | The money tree for one trace: stores each level's answer, derives amounts top-down, applies revisions |
 | `src/lib/chat.js` | Follow-up questions: tree snapshot with level IDs, chat schema (answer + revisions), history |
@@ -49,10 +51,36 @@ If a page can't be read (browser pages, the Web Store, PDFs), type the details i
 
 The Gemini REST API keeps no server-side session, so a conversation is continued by resending the last
 few questions and answers with each new question, along with a fresh snapshot of every level analyzed so
-far. The tree belongs to the trace: switching models affects later requests, while levels you've already
+far. The snapshot and the shopping page data go in an opening reference turn, and the new question is sent
+on its own at the end. That way "that website" or "that source" refers to what the last answer cited, not the
+store you're shopping on. Each answer lists its **sources**: the specific publication or dataset, where in it to
+look, and a link only when Gemini is confident the page exists. Those sources stay in the conversation, so you can
+ask follow-ups about them. The tree belongs to the trace: switching models affects later requests, while levels you've already
 seen stay as they are. Click **Trace my money** again to start over with the new model.
 
 Run the unit tests with `npm test` (Node 20+, no dependencies).
+
+## Choosing a model
+
+Gemini's model list can't tell the extension which models are overloaded right now, which have no free-tier
+quota for your key, or which are closed to new users. It finds out from the error when a request fails, so:
+
+- **Auto (the default)** ranks models for a balance of accuracy and speed: the newest stable **Flash**, then
+  **Flash-Lite** (faster, with more free quota), then Flash previews, then **Pro**, then older generations.
+  If a model is overloaded (503), rate-limited (429), out of daily quota, not in your free tier, or retired
+  (404), Auto moves to the next one, trying at most 3 per request. The line under the dropdown says which
+  model answered and what was skipped.
+- What it learns lasts for the session: busy and rate-limited models are avoided for about a minute (or for as
+  long as Gemini's `retryDelay` says), and models your key can't use are marked in the dropdown and disabled
+  until you enter a key again.
+- **Picking a model yourself** uses only that model. If it fails, the error says why (for example, "isn't in
+  the free tier for your key") and suggests Auto.
+
+| Group in the dropdown | What it means |
+|---|---|
+| Recommended | Newest stable Flash (balanced), Flash-Lite (fastest), and Pro (most careful, slow, little or no free quota) |
+| Preview | Newer models that are often overloaded and can be withdrawn without notice |
+| Older | Earlier generations, often unavailable to new API keys |
 
 ## API key security
 
